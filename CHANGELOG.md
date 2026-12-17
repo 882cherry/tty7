@@ -7,7 +7,212 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Refresh in the Files header** — The Files tab's heading has a Refresh
+  button, like the SFTP browser's, that re-reads every folder the tree is
+  showing (#1244).
+
+- **Remote files and folders can be copied as a path or as host:path** — The
+  SFTP panel's right-click menu now has **Copy Path** and **Copy as host:path**
+  for files and folders alike; before, a folder's path could only be read off
+  the breadcrumb after opening it. The Files tree of a remote workspace, which
+  already copied the bare path, gains **Copy as host:path** too, so a remote
+  location pastes straight into `scp` or `rsync` as `user@host:/path` (#1205).
+
+- **Middle-click closes a tab** — Middle-clicking a row in the sidebar or a
+  chip in the top tab strip closes that tab, the same as its × button, so you
+  no longer have to aim for the button that only appears on hover (#1204).
+
+- **Tap to click in full-screen programs on the phone** — When the program in
+  a pane has turned on mouse reporting (htop, lazygit, vim with `mouse=a`,
+  OpenCode-style agents), a quick tap on the terminal in the mobile app now
+  clicks the cell under the finger, with a brief mark where it landed. The
+  keyboard no longer pops up on those taps; its key in the bar brings it up.
+  Swipes and long-press selection work as before, and panes that don't
+  report the mouse still take a tap as a request for the keyboard.
+
+- **The side panel's error states come with a way out** — The Changes tab's
+  "Not a git repository" offers **Initialize repository**, which runs
+  `git init` in the pane's folder (on the remote machine for a remote pane) and
+  shows the new repository straight away. A failed GitHub list or detail —
+  signed out, rate limited, offline — has a **Refresh** button under the
+  message, so the `gh auth login` the hint suggests is one click from taking
+  effect. In the Files tab, a folder that could not be read and a search that
+  failed each carry a **Retry**.
+
+- **Hidden files in the Files tree are a setting you can find and that sticks**
+  — An eye button on the Files header shows or hides dotfiles such as `.git`,
+  `.github` and `.env`, and stays pressed while they are listed. The choice is
+  saved as `files_show_hidden` and has a switch under Settings → General →
+  Files, so it no longer resets to hidden on every launch, and the row menu's
+  Show/Hide Dotfiles item follows the same setting. A folder that holds only
+  hidden files offers a Show link in place of the bare note. Turning hidden
+  files on now re-reads the open folders, so a dotfile created while they were
+  hidden appears instead of staying missing until something else changed the
+  folder (#1236, #1244).
+
+- **`tty7 agents --json` says what a waiting agent asks.** While Claude Code
+  or Codex waits on a question (`AskUserQuestion`, `request_user_input`) or a
+  permission dialog, the agent's state carries a `prompt`: the questions and
+  their options, or the tool with its command or file, under an `id` that
+  changes with each new prompt. The same field reaches the desktop and the
+  phone app's agent status. It is absent when nothing is asked, so existing
+  readers see no change.
+
 ### Fixed
+
+- **The update check no longer fails on a shared rate limit** - Checking for
+  updates asked GitHub anonymously, and GitHub allows 60 anonymous requests an
+  hour per IP address, shared by every machine and tool behind one router.
+  Once anything else on the network spent them, Settings showed "GitHub API
+  rate limit exceeded" and no update arrived. The check now signs in with the
+  same token the GitHub panel uses (`GH_TOKEN`, `GITHUB_TOKEN`, then
+  `gh auth token`), which carries the user's own 5,000-an-hour quota. Without
+  a token, or with one GitHub rejects, it asks anonymously as before. The
+  token goes only to `api.github.com`, never to the release-asset download.
+
+- **Clicking a path an agent printed from another folder opens it** - A
+  relative path was only looked up under the pane's directory and its
+  repository, so a coding agent started in one repository and working in the
+  one beside it printed paths that a Ctrl/Cmd-click answered with "nothing by
+  that name". A click that misses both now searches the folders above the
+  pane's directory, the pane's directory and repository (for a file whose path
+  ends in what was printed), and the folders beside the repository, and opens
+  the first match. The folder it was found under becomes an extra root for that
+  pane, so the agent's later paths underline without a search.
+
+- **Phone access works with the Linux tarball** — When `tty7-server` cannot
+  find `tty7-gateway` beside it or on PATH, it now starts the bundled
+  `tty7-app --mobile-gateway` so you can turn on Allow phone access (#1354).
+
+- **The CLI resize e2e no longer fails on a correct capture** -
+  `capture_still_answers_after_a_resize` now allows for the mode restore that
+  the default `capture` form puts ahead of the newest segment. When the shell
+  repainted after a resize, that restore (`?1004h` from ConPTY, `?2004h` from
+  bash) failed the test on a correct capture and turned CI red on `main` at
+  random (#1330).
+
+- **Long Markdown files preview without freezing the window** — With the
+  editor's Markdown preview on, opening a long notes file (hundreds of KB)
+  froze tty7: the preview laid out the whole document on every repaint, and
+  the window repaints whenever a terminal prints. It now draws only the part
+  on screen and takes the text only when it changes (#1328).
+
+- **Markdown preview text can be selected and copied** — The editor's rendered
+  Markdown ignored the mouse, so nothing you were reading could be copied out.
+  Drag to select, ⌘C / Ctrl+C to copy and ⌘A / Ctrl+A to select all now work
+  there, as they already did in the GitHub panel.
+
+- **The mobile keyboard key puts the keyboard away** — On the phone app, a
+  second tap on the keyboard key now closes the keyboard whether it was opened
+  by the key or by tapping the message box, and the key shows pressed in both
+  cases. Opened from the message box, the tap used to move typing to the
+  terminal instead, so the keyboard stayed up and the key stayed pressed
+  (#1251).
+
+- **Scanning a pairing code on Android no longer freezes the app** — On some
+  Android phones the camera never appeared behind the scanner, and tapping
+  Cancel left the screen blank, because the page stayed hidden until the
+  scanner answered and it never did. Cancel and Back now bring the screen back
+  at once. A scan that finds no code within 20 seconds stops and offers Try
+  again or Paste code instead, and a windowed scan that fails on Android is
+  retried with the scanner's full-screen camera (#1211).
+
+- **Tapping an agent's choice on the phone picks it reliably** — In the mobile
+  app, a choice in an arrow menu (such as "trust this folder?") is now typed as
+  separate keys with short pauses, the way the desktop composer types, and in
+  the arrow form the program asked for. Sent all at once, the agent could miss
+  the move or the Enter. After one tap the buttons dim and take no second tap
+  until the question changes, and a tap on buttons the screen has already moved
+  past is dropped rather than typing a stray digit or Enter into the next
+  prompt. A tap while the pane is reconnecting buzzes and says it wasn't sent,
+  where before it did nothing. A numbered menu scrolled so its first options
+  are off screen now shows its buttons too.
+
+- **Search reads dotfiles when the Files tree shows them** — With "Show
+  Dotfiles" on in the Files tree, searching file contents now also looks in
+  `.env`, `.github/workflows/` and the other files the tree lists. The
+  content search used to skip them whatever the tree showed.
+
+- **The Files tree keeps showing new files** — When the file watcher would not
+  open, would not take a new folder, or went away, the tree stopped refreshing
+  for good and never tried again. It now retries with a growing wait, and while
+  it has no watcher the tree says "Not refreshing automatically" with a Retry
+  link. A dotfile made while dotfiles are hidden now appears once they are
+  shown, and changes on two hosts in the same instant no longer cost one of
+  them its refresh (#1244).
+
+- **An untracked file's diff preview no longer sticks on "Reading…"** —
+  Switching tabs while the diff overlay was reading an untracked file left
+  that overlay waiting forever, and could show the file's preview in the
+  other tab's overlay instead. The read's answer now goes to the overlay
+  that asked for it, and an answer nobody is waiting on any more is dropped.
+
+- **Clicking a file in the Changes panel shows its diff** — The diff view now
+  opens the picked file at its top. It used to keep the scroll position from
+  the full list, so after scrolling it could land past the end of the file
+  and look blank. A file you had collapsed in the list now opens expanded, and
+  a file with no line changes (a rename, a mode change, an empty file) says
+  "No content changes" under its header instead of showing nothing (#1198).
+
+- **The unknown-host-key dialog answers the keyboard** — When an SSH server's
+  key is not yet known, the dialog now takes focus as soon as it appears, and
+  Escape aborts it. Before, the dialog never had focus, so Escape did nothing
+  and keystrokes went to the terminal behind it. Enter does nothing on this
+  dialog, so an Enter you were already typing can't trust an unchecked key;
+  click Trust to accept it.
+
+- **A failed port forward says why, in full** — In the Info panel, a forward
+  that fails to start used to swap its `→ host:port` mapping for the error,
+  cut off on one line with no way to read the rest. The row now keeps the
+  mapping and shows the error in red on a second line; hovering it shows the
+  whole message, and right-clicking the row offers Copy Error.
+
+- **A failed SFTP action no longer blanks the file list** — When a download or
+  upload could not start, or a rename, delete or chmod failed, the SFTP panel
+  replaced the whole listing with the error, `..` included, and gave no way to
+  put it away. The error now sits in a dismissable strip above the listing,
+  which stays usable. A folder that cannot be listed still says so in place of
+  the rows, now with **Retry** and **Go Up**.
+
+- **Sidebar group buttons are easier to hit** — The pin and "+" buttons on a
+  sidebar group header now take clicks across a 24×24 area instead of a 16×16
+  one. The icons and the header's height stay the same.
+
+- **Settings text and controls meet the contrast and sizing rules** —
+  Descriptions, paths, counts and hints in Settings were drawn as faded
+  foreground, as low as 2.2:1 on the light default. They now use the theme's
+  caption colour, which stays at 4.5:1 or better in every built-in theme.
+  Status words (Unsaved, Live, Installed, conflicts) use the theme's own
+  warning, success and danger colours instead of fixed hexes. Text fields and
+  dropdowns are 28px with a light fill and no outline, a focused field gets an
+  accent ring, and on switches and slider fills use the accent colour.
+
+- **The Changes tab says when git status fails** — When git could not be run
+  or answered with an error (a timeout, a dropped remote link, a locked index)
+  and nothing had been read yet, the tab sat on "Loading…" for ever. It now
+  shows "Couldn't read git status" with git's own reason, a **Retry** button
+  that asks again at once, and **Copy error**.
+
+- **A restored Codex session survives a second restart** — After a restart
+  brings a Codex conversation back, the pane now remembers which session it
+  resumed right away. It used to learn the id only from Codex's first new
+  turn, so restarting again before that brought the pane back as a plain
+  shell (#1260).
+
+- **The GitHub and Info tabs fit their text to the side panel** — Issue and pull
+  request titles, bodies and rows, and the Info tab's messages, now wrap or
+  truncate at the panel's edge and follow it as it resizes. On Linux they were
+  laid out at a width of their own, so they ran off the panel and were clipped,
+  or sat in a narrow column with the rest of the panel empty.
+
+- **bash marks the first command of a new pane on systemd 258 distributions** —
+  On Ubuntu 26.04 and other systems whose `/etc/profile.d` ships systemd's
+  `80-systemd-osc-context.sh`, the first line run in a new bash pane reported
+  no command-start or command-end mark, so `tty7 exec` said the shell never ran
+  it and an agent launched as the pane's first command went undetected. Every
+  command is marked again.
 
 - **An update no longer leaves pane shells off the local network on macOS** —
   The relaunched app asks the running server to hand itself over to the new
@@ -33,7 +238,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   taken over, with Take Back, as if the notice had arrived. Opening a workspace
   and Take Back still take it (#1193).
 
+- **The mobile gateway no longer crashes when macOS can't open its
+  configuration store** — Looking up the system proxy asks SystemConfiguration
+  for a dynamic store, which can come back NULL while the network is changing
+  (sleep/wake, Wi-Fi, VPN). That used to panic the `mobile-gateway-rt` thread
+  and take the app down. The lookup now reports no system proxy instead
+  (#1234).
+
 ### Changed
+
+- **A folder group's pin is a marker, not a button** — The pin on a pinned
+  folder group's header used to unpin the group on a single click, with no
+  undo, scattering its tabs back into auto groups. It now only marks the group
+  as pinned (its tooltip says "Pinned folder") and a click on it folds the group
+  like the rest of the header. Unpin from the header's right-click menu.
+
+- **Double-click a tab to rename it** — Double-clicking a tab in the top
+  strip or the sidebar opens the same inline rename box as the context
+  menu's Rename. A double-click on a top-strip tab used to zoom the window;
+  the empty title bar around the tabs still does.
 
 - **Filled document headers share the terminal button** — Both the editor and
   diff show the current terminal's name in Fill Window. Clicking it docks the
@@ -44,6 +267,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same switch as the editor. Localized tooltips and accessible button
   names identify each choice, and the pressed state reflects the view or
   layout actually displayed.
+
+- **A zoomed pane says so** — A zoomed pane now wears a badge in its top-right
+  corner, "Zoomed · 1 of N panes" with the zoom shortcut beside it, so the
+  zoom is visible even with the sidebar collapsed. Clicking the badge puts the
+  layout back. The pane's context menu reads *Unzoom Pane* while it is zoomed.
 
 ## [26.10.0] - 2026-10-12
 

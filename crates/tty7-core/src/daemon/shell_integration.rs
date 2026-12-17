@@ -20,6 +20,24 @@ if [[ -o interactive ]] && [[ -z "$TTY7_SHELL_INTEGRATION" ]]; then
     unset __tty7_hf_list __tty7_hf_known
   fi
 
+  # Report aliases and user functions so tty7's command-position completion
+  # can offer them (e.g. oh-my-zsh `gst`/`gco`/`ll`) without handing off.
+  if [[ -n "$TTY7_CONFIG_DIR" && -d "$TTY7_CONFIG_DIR" ]]; then
+    __tty7_cmds_tmp="$TTY7_CONFIG_DIR/.shell-commands-zsh.$$"
+    typeset -a __tty7_cmds
+    __tty7_cmds=()
+    for __tty7_cmd_name in "${(k)aliases[@]}" "${(k)functions[@]}"; do
+      [[ -n "$__tty7_cmd_name" && "$__tty7_cmd_name" != _* && "$__tty7_cmd_name" != *[[:space:]]* ]] && __tty7_cmds+=("$__tty7_cmd_name")
+    done
+    if builtin printf '%s\n' "${__tty7_cmds[@]}" > "$__tty7_cmds_tmp" 2>/dev/null; then
+      command mv -f "$__tty7_cmds_tmp" "$TTY7_CONFIG_DIR/shell-commands-zsh" 2>/dev/null \
+        || command rm -f "$__tty7_cmds_tmp" 2>/dev/null
+    else
+      command rm -f "$__tty7_cmds_tmp" 2>/dev/null
+    fi
+    unset __tty7_cmds_tmp __tty7_cmds __tty7_cmd_name
+  fi
+
   # Per-pane history, when the app asked for it. This runs after the user's
   # .zshrc, which is the only reason it can work at all: $HISTFILE is theirs to
   # set, wherever they like, and nothing outside this shell knew where it
@@ -236,6 +254,23 @@ if [[ $- == *i* ]] && [[ -z "$TTY7_SHELL_INTEGRATION" ]]; then
     unset __tty7_hf_list __tty7_hf_known
   fi
 
+  # Report aliases and user functions so tty7's command-position completion
+  # can offer them without handing off.
+  if [[ -n "$TTY7_CONFIG_DIR" && -d "$TTY7_CONFIG_DIR" ]]; then
+    __tty7_cmds_tmp="$TTY7_CONFIG_DIR/.shell-commands-bash.$$"
+    if { builtin compgen -a -A function 2>/dev/null || :; } | while IFS= read -r __tty7_cmd_name; do
+      if [[ -n "$__tty7_cmd_name" && "$__tty7_cmd_name" != _* && "$__tty7_cmd_name" != *[[:space:]]* ]]; then
+        builtin printf '%s\n' "$__tty7_cmd_name"
+      fi
+    done > "$__tty7_cmds_tmp" 2>/dev/null; then
+      command mv -f "$__tty7_cmds_tmp" "$TTY7_CONFIG_DIR/shell-commands-bash" 2>/dev/null \
+        || command rm -f "$__tty7_cmds_tmp" 2>/dev/null
+    else
+      command rm -f "$__tty7_cmds_tmp" 2>/dev/null
+    fi
+    unset __tty7_cmds_tmp __tty7_cmd_name
+  fi
+
   # Per-pane history — see the zsh block for why this can only be done here,
   # after the user's rc has decided where their history lives. bash loads the
   # file after the startup files too, so repointing here still precedes the
@@ -439,14 +474,20 @@ if [[ $- == *i* ]] && [[ -z "$TTY7_SHELL_INTEGRATION" ]]; then
       if [[ -n "${READLINE_LINE+x}" ]]; then return; fi
       if [[ -z "${__bp_preexec_interactive_mode:-}" ]]; then
         return
-      else
-        if [[ 0 -eq "${BASH_SUBSHELL:-}" ]]; then
-          __bp_preexec_interactive_mode=""
-        fi
       fi
+      # tty7 change: a PROMPT_COMMAND entry leaves the flag alone instead of
+      # spending it. Upstream checks this after clearing the flag, which loses
+      # the first command of a session whenever PROMPT_COMMAND is an array with
+      # entries after ours: `__bp_install` sets the flag from inside entry 0,
+      # bash then runs the later entries of that same round (systemd 258's
+      # 80-systemd-osc-context.sh puts one there), the first of them clears the
+      # flag, and the `__bp_interactive_mode` that install appends does not run
+      # until the next round — so the first line typed got no C or D mark.
       if __bp_in_prompt_command "${BASH_COMMAND:-}"; then
-        __bp_preexec_interactive_mode=""
         return
+      fi
+      if [[ 0 -eq "${BASH_SUBSHELL:-}" ]]; then
+        __bp_preexec_interactive_mode=""
       fi
       local this_command
       this_command=$(
@@ -3738,6 +3779,69 @@ mod tests {
         );
     }
 
+    /// A bash on PATH that runs an array `PROMPT_COMMAND` (5.1+), which the
+    /// case below needs — the macOS system bash is 3.2.
+    #[cfg(unix)]
+    fn bash_with_array_prompt_command() -> Option<String> {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join("bash"))
+            .filter(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+            .find(|bash| {
+                std::process::Command::new(bash)
+                    .args(["-c", "(( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) ))"])
+                    .status()
+                    .is_ok_and(|s| s.success())
+            })
+    }
+
+    /// systemd 258's /etc/profile.d/80-systemd-osc-context.sh (Ubuntu 26.04
+    /// and the like) turns `PROMPT_COMMAND` into an array with an entry of its
+    /// own after ours. The first prompt round then ran that entry after
+    /// bash-preexec had armed itself, it spent the arming, and the first line
+    /// typed in a new pane reported no C or D mark — `tty7 exec` read that as
+    /// a line the shell never ran.
+    #[cfg(unix)]
+    #[test]
+    fn bash_marks_the_first_command_when_profile_d_extends_prompt_command() {
+        let Some(bash) = bash_with_array_prompt_command() else {
+            eprintln!("skipping: no bash 5.1+ on PATH");
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rcfile = dir.path().join("bashrc");
+        // The shape of the systemd script: an empty slot for a legacy bashrc
+        // to assign over, then its own precmd appended after it.
+        let prelude = "__profile_d_precmd() { :; }\n\
+                       PROMPT_COMMAND+=('')\n\
+                       PROMPT_COMMAND+=(__profile_d_precmd)\n";
+        std::fs::write(&rcfile, format!("{prelude}{BASH_INTEGRATION}")).expect("write rcfile");
+        let injection = Injection {
+            env: HashMap::from([
+                ("TTY7_SHELL_INTEGRATION".to_string(), String::new()),
+                (
+                    "HOME".to_string(),
+                    dir.path().to_string_lossy().into_owned(),
+                ),
+            ]),
+            args: vec![
+                "--rcfile".to_string(),
+                rcfile.to_string_lossy().into_owned(),
+                "-i".to_string(),
+            ],
+            replaces_argv: true,
+            dir: None,
+        };
+        let text = prompt_cycle_over_pty(&bash, &injection, b"false\n", Some(dir.path()));
+
+        for mark in ["133;C;false", FAILED_COMMAND_MARK] {
+            assert!(
+                text.contains(mark),
+                "the first command must report {mark:?}; got:\n{text}"
+            );
+        }
+    }
+
     /// `shells::nushell_path` is Windows-only (nu has no fixed install path
     /// there); on unix the binary is whatever `nu` resolves to on PATH.
     #[cfg(unix)]
@@ -3784,5 +3888,141 @@ mod tests {
             PathBuf::from("C:/Windows"),
             "`cd` must move the pane's reported cwd; got:\n{text}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zsh_and_bash_integrations_export_aliases_and_functions_atomically() {
+        let find_shell = |bin: &str, fallback: &str| -> Option<PathBuf> {
+            std::env::var_os("PATH")
+                .and_then(|path| {
+                    std::env::split_paths(&path)
+                        .map(|dir| dir.join(bin))
+                        .find(|p| p.is_file())
+                })
+                .or_else(|| {
+                    Path::new(fallback)
+                        .is_file()
+                        .then(|| PathBuf::from(fallback))
+                })
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        if let Some(zsh) = find_shell("zsh", "/bin/zsh") {
+            let zdot = dir.path().join("zdot");
+            std::fs::create_dir_all(&zdot).unwrap();
+            let zshrc = format!(
+                "alias gst='git status'\nmy_test_fn() {{ :; }}\n_hidden_fn() {{ :; }}\n{ZSH_INTEGRATION}"
+            );
+            std::fs::write(zdot.join(".zshrc"), zshrc).unwrap();
+            let out = std::process::Command::new(zsh)
+                .args(["-i", "-c", "print -r -- \"tmp=${__tty7_cmds_tmp-unset}\""])
+                .env("ZDOTDIR", &zdot)
+                .env("TTY7_CONFIG_DIR", dir.path())
+                .env_remove("TTY7_SHELL_INTEGRATION")
+                .output()
+                .expect("run zsh");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("tmp=unset"),
+                "zsh integration must unset temp vars; stdout={stdout:?}"
+            );
+            let exported = std::fs::read_to_string(dir.path().join("shell-commands-zsh"))
+                .expect("shell-commands-zsh written");
+            let lines: Vec<&str> = exported.lines().collect();
+            assert!(lines.contains(&"gst"), "missing gst in {lines:?}");
+            assert!(
+                lines.contains(&"my_test_fn"),
+                "missing my_test_fn in {lines:?}"
+            );
+            assert!(
+                !lines.contains(&"_hidden_fn"),
+                "underscore helper must be excluded: {lines:?}"
+            );
+        }
+
+        if let Some(bash) = find_shell("bash", "/bin/bash") {
+            let rc = dir.path().join("bashrc");
+            let bashrc = format!(
+                "shopt -s expand_aliases\nalias ll='ls -la'\nmy_bash_fn() {{ :; }}\n_hidden_bash() {{ :; }}\n{BASH_INTEGRATION}"
+            );
+            std::fs::write(&rc, bashrc).unwrap();
+            let out = std::process::Command::new(&bash)
+                .args([
+                    "--rcfile",
+                    rc.to_str().unwrap(),
+                    "-i",
+                    "-c",
+                    "printf 'tmp=%s\\n' \"${__tty7_cmds_tmp-unset}\"",
+                ])
+                .env("TTY7_CONFIG_DIR", dir.path())
+                .env_remove("TTY7_SHELL_INTEGRATION")
+                .output()
+                .expect("run bash");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("tmp=unset"),
+                "bash integration must unset temp vars; stdout={stdout:?}"
+            );
+            let exported = std::fs::read_to_string(dir.path().join("shell-commands-bash"))
+                .expect("shell-commands-bash written");
+            let lines: Vec<&str> = exported.lines().collect();
+            assert!(lines.contains(&"ll"), "missing ll in {lines:?}");
+            assert!(
+                lines.contains(&"my_bash_fn"),
+                "missing my_bash_fn in {lines:?}"
+            );
+            assert!(
+                !lines.contains(&"_hidden_bash"),
+                "underscore helper must be excluded: {lines:?}"
+            );
+
+            // An empty export must retire the previous shell's aliases.
+            std::fs::write(&rc, format!("set -o pipefail\n{BASH_INTEGRATION}")).unwrap();
+            let empty = std::process::Command::new(&bash)
+                .args(["--rcfile", rc.to_str().unwrap(), "-i", "-c", "true"])
+                .env("TTY7_CONFIG_DIR", dir.path())
+                .env_remove("TTY7_SHELL_INTEGRATION")
+                .output()
+                .unwrap();
+            assert!(empty.status.success());
+            let refreshed =
+                std::fs::read_to_string(dir.path().join("shell-commands-bash")).unwrap();
+            assert!(
+                !refreshed
+                    .lines()
+                    .any(|name| name == "ll" || name == "my_bash_fn")
+            );
+
+            // Regression: when the last symbol from `compgen -a -A function` starts
+            // with `_`, the while loop's exit status must not drop the whole export.
+            let underscore_last_dir = tempfile::tempdir().expect("tempdir");
+            let underscore_rc = underscore_last_dir.path().join("bashrc");
+            let underscore_bashrc = format!(
+                "shopt -s expand_aliases\nalias ll='ls -la'\n_zzz_last() {{ :; }}\n{BASH_INTEGRATION}"
+            );
+            std::fs::write(&underscore_rc, underscore_bashrc).unwrap();
+            let _ = std::process::Command::new(&bash)
+                .args([
+                    "--rcfile",
+                    underscore_rc.to_str().unwrap(),
+                    "-i",
+                    "-c",
+                    "true",
+                ])
+                .env("TTY7_CONFIG_DIR", underscore_last_dir.path())
+                .env_remove("TTY7_SHELL_INTEGRATION")
+                .output()
+                .expect("run bash with trailing underscore fn");
+            let exported =
+                std::fs::read_to_string(underscore_last_dir.path().join("shell-commands-bash"))
+                    .expect("shell-commands-bash written when last function starts with _");
+            let lines: Vec<&str> = exported.lines().collect();
+            assert!(lines.contains(&"ll"), "missing ll in {lines:?}");
+            assert!(
+                !lines.contains(&"_zzz_last"),
+                "underscore helper must be excluded: {lines:?}"
+            );
+        }
     }
 }
