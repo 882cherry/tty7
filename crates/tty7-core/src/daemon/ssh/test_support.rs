@@ -32,6 +32,12 @@ pub(crate) enum Exec {
     /// Success and nothing more: a command that never finishes. The server
     /// never closes, so only the client can.
     Hangs,
+    /// CHANNEL_FAILURE: the server refuses `exec` requests.
+    Refused,
+    /// Runs the requested command under `/bin/sh -c` wired to the channel,
+    /// like a real POSIX/embedded SSH daemon.
+    #[cfg(unix)]
+    Shell,
 }
 
 /// How the server answers a request for the `sftp` subsystem.
@@ -152,15 +158,31 @@ impl server::Handler for Sshd {
     async fn exec_request(
         &mut self,
         channel: ChannelId,
-        _command: &[u8],
+        command: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        session.channel_success(channel)?;
-        if let Exec::Exits = self.exec {
-            session.data(channel, &b"ok\n"[..])?;
-            session.exit_status_request(channel, 0)?;
-            session.eof(channel)?;
-            session.close(channel)?;
+        match self.exec {
+            Exec::Refused => {
+                session.channel_failure(channel)?;
+            }
+            Exec::Exits => {
+                session.channel_success(channel)?;
+                session.data(channel, &b"ok\n"[..])?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+            }
+            Exec::Hangs => {
+                session.channel_success(channel)?;
+            }
+            #[cfg(unix)]
+            Exec::Shell => {
+                session.channel_success(channel)?;
+                if let Some(ch) = self.channels.remove(&channel) {
+                    let cmd = String::from_utf8_lossy(command).into_owned();
+                    tokio::spawn(run_shell_channel(ch, cmd));
+                }
+            }
         }
         Ok(())
     }
@@ -183,6 +205,83 @@ impl server::Handler for Sshd {
         self.counts.closed.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+}
+
+#[cfg(unix)]
+async fn run_shell_channel(mut ch: Channel<server::Msg>, cmd: String) {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Ok(mut child) = tokio::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&cmd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        let _ = ch.exit_status(127).await;
+        let _ = ch.eof().await;
+        let _ = ch.close().await;
+        return;
+    };
+
+    let mut stdin = child.stdin.take();
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let mut out_buf = [0u8; 8192];
+    let mut err_buf = [0u8; 8192];
+    let mut stdout_done = false;
+    let mut stderr_done = false;
+
+    while !(stdout_done && stderr_done) {
+        tokio::select! {
+            res = stdout.read(&mut out_buf), if !stdout_done => match res {
+                Ok(0) | Err(_) => stdout_done = true,
+                Ok(n) => {
+                    if ch.data(&out_buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            },
+            res = stderr.read(&mut err_buf), if !stderr_done => match res {
+                Ok(0) | Err(_) => stderr_done = true,
+                Ok(n) => {
+                    if ch.extended_data(1, &err_buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            },
+            msg = ch.wait() => match msg {
+                Some(russh::ChannelMsg::Data { data }) => {
+                    if let Some(ref mut w) = stdin
+                        && w.write_all(&data).await.is_err()
+                    {
+                        stdin = None;
+                    }
+                }
+                Some(russh::ChannelMsg::Eof) => {
+                    stdin = None;
+                }
+                Some(russh::ChannelMsg::Close) | None => {
+                    stdin = None;
+                    let _ = child.kill().await;
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    drop(stdin);
+    let code = child
+        .wait()
+        .await
+        .ok()
+        .and_then(|s| s.code())
+        .unwrap_or(1) as u32;
+    let _ = ch.exit_status(code).await;
+    let _ = ch.eof().await;
+    let _ = ch.close().await;
 }
 
 struct SftpServer;
@@ -209,6 +308,11 @@ impl FakeSshd {
     /// A server that answers the `sftp` subsystem request as `subsystem` says.
     pub(crate) async fn with_subsystem(subsystem: Subsystem) -> FakeSshd {
         Self::start(Exec::Hangs, subsystem, None, false).await
+    }
+
+    /// A server with both custom `exec` and `sftp` subsystem behaviour.
+    pub(crate) async fn with_exec_and_subsystem(exec: Exec, subsystem: Subsystem) -> FakeSshd {
+        Self::start(exec, subsystem, None, false).await
     }
 
     /// A server that completes the handshake and then never answers a channel

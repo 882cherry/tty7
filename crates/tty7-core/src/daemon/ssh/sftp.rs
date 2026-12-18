@@ -14,6 +14,7 @@ use crate::daemon::protocol::{
     SftpTransferKind, SftpTransferSpec,
 };
 
+use super::scp::ScpBackend;
 use super::{ConnectionKey, SshConnection, SshManager};
 
 const CHUNK: usize = 256 * 1024;
@@ -78,7 +79,7 @@ pub fn safe_local_name(name: &str) -> bool {
     )
 }
 
-fn download_temp_path(lpath: &Path) -> PathBuf {
+pub(super) fn download_temp_path(lpath: &Path) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
@@ -179,7 +180,7 @@ impl Default for JobProgress {
     }
 }
 
-struct Job {
+pub(super) struct Job {
     id: u64,
     pane_id: u64,
     kind: SftpTransferKind,
@@ -191,33 +192,33 @@ struct Job {
 }
 
 impl Job {
-    fn is_cancelled(&self) -> bool {
+    pub(super) fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
     }
 
-    fn set_total(&self, total: u64) {
+    pub(super) fn set_total(&self, total: u64) {
         self.progress.lock().unwrap().set_total(total);
     }
 
-    fn set_current(&self, path: impl Into<String>) {
+    pub(super) fn set_current(&self, path: impl Into<String>) {
         self.progress.lock().unwrap().set_current(path);
     }
 
-    fn add_bytes(&self, n: u64) {
+    pub(super) fn add_bytes(&self, n: u64) {
         self.progress.lock().unwrap().add_bytes(n);
     }
 
-    fn finish(&self) {
+    pub(super) fn finish(&self) {
         self.progress.lock().unwrap().finish();
         *self.done_at.lock().unwrap() = Some(Instant::now());
     }
 
-    fn fail(&self, reason: impl Into<String>) {
+    pub(super) fn fail(&self, reason: impl Into<String>) {
         self.progress.lock().unwrap().fail(reason);
         *self.done_at.lock().unwrap() = Some(Instant::now());
     }
 
-    fn mark_cancelled(&self) {
+    pub(super) fn mark_cancelled(&self) {
         self.progress.lock().unwrap().cancel();
         *self.done_at.lock().unwrap() = Some(Instant::now());
     }
@@ -246,13 +247,19 @@ impl Job {
     }
 }
 
+#[derive(Clone)]
+enum FileBackend {
+    Sftp(Arc<SftpSession>),
+    Scp(Arc<ScpBackend>),
+}
+
 struct SessionSlot {
     inner: tokio::sync::Mutex<Option<CachedSession>>,
 }
 
 struct CachedSession {
     conn: Weak<SshConnection>,
-    sftp: Arc<SftpSession>,
+    backend: FileBackend,
 }
 
 pub struct SftpManager {
@@ -273,8 +280,13 @@ impl SftpManager {
 
     pub fn list(&self, conn: &Arc<SshConnection>, path: &str) -> Result<Vec<SftpEntry>, String> {
         SshManager::global().handle().block_on(async {
-            self.with_session(conn, |sftp| async move { list_dir(&sftp, path).await })
-                .await
+            self.with_session(conn, |backend| async move {
+                match backend {
+                    FileBackend::Sftp(sftp) => list_dir(&sftp, path).await,
+                    FileBackend::Scp(scp) => scp.list_dir(path).await,
+                }
+            })
+            .await
         })
     }
 
@@ -286,21 +298,26 @@ impl SftpManager {
         on_progress: &(dyn Fn(u64) + Send + Sync),
     ) -> Result<(), String> {
         SshManager::global().handle().block_on(async {
-            self.with_session(conn, |sftp| async move {
-                let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
-                let mut file = sftp
-                    .open_with_flags(path.to_string(), flags)
-                    .await
-                    .map_err(|e| format!("{e}"))?;
-                let mut written = 0u64;
-                for chunk in bytes.chunks(CHUNK) {
-                    file.write_all(chunk).await.map_err(|e| format!("{e}"))?;
-                    written += chunk.len() as u64;
-                    on_progress(written);
+            self.with_session(conn, |backend| async move {
+                match backend {
+                    FileBackend::Sftp(sftp) => {
+                        let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
+                        let mut file = sftp
+                            .open_with_flags(path.to_string(), flags)
+                            .await
+                            .map_err(|e| format!("{e}"))?;
+                        let mut written = 0u64;
+                        for chunk in bytes.chunks(CHUNK) {
+                            file.write_all(chunk).await.map_err(|e| format!("{e}"))?;
+                            written += chunk.len() as u64;
+                            on_progress(written);
+                        }
+                        file.flush().await.map_err(|e| format!("{e}"))?;
+                        file.shutdown().await.map_err(|e| format!("{e}"))?;
+                        Ok(())
+                    }
+                    FileBackend::Scp(scp) => scp.put_bytes(path, bytes, on_progress).await,
                 }
-                file.flush().await.map_err(|e| format!("{e}"))?;
-                file.shutdown().await.map_err(|e| format!("{e}"))?;
-                Ok(())
             })
             .await
         })
@@ -308,8 +325,13 @@ impl SftpManager {
 
     pub fn op(&self, conn: &Arc<SshConnection>, op: &SftpOp) -> SftpOpResult {
         let result = SshManager::global().handle().block_on(async {
-            self.with_session(conn, |sftp| async move { run_op(&sftp, op).await })
-                .await
+            self.with_session(conn, |backend| async move {
+                match backend {
+                    FileBackend::Sftp(sftp) => run_op(&sftp, op).await,
+                    FileBackend::Scp(scp) => scp.run_op(op).await,
+                }
+            })
+            .await
         });
         match result {
             Ok(r) => r,
@@ -322,7 +344,7 @@ impl SftpManager {
         conn: &Arc<SshConnection>,
         spec: SftpTransferSpec,
     ) -> Result<u64, String> {
-        let sftp = SshManager::global()
+        let backend = SshManager::global()
             .handle()
             .block_on(async { self.session_for(conn).await })?;
 
@@ -340,7 +362,10 @@ impl SftpManager {
         self.jobs.lock().unwrap().insert(id, job.clone());
 
         SshManager::global().handle().spawn(async move {
-            run_transfer(sftp, spec, job).await;
+            match backend {
+                FileBackend::Sftp(sftp) => run_transfer(sftp, spec, job).await,
+                FileBackend::Scp(scp) => scp.run_transfer(spec, job).await,
+            }
         });
         Ok(id)
     }
@@ -375,22 +400,22 @@ impl SftpManager {
 
     async fn with_session<T, F, Fut>(&self, conn: &Arc<SshConnection>, f: F) -> Result<T, String>
     where
-        F: Fn(Arc<SftpSession>) -> Fut,
+        F: Fn(FileBackend) -> Fut,
         Fut: Future<Output = Result<T, String>>,
     {
-        let sftp = self.session_for(conn).await?;
-        match f(sftp).await {
+        let backend = self.session_for(conn).await?;
+        match f(backend).await {
             Ok(v) => Ok(v),
             Err(e) if is_transport_failure(&e) => {
                 self.invalidate(conn.key());
-                let sftp = self.session_for(conn).await?;
-                f(sftp).await
+                let backend = self.session_for(conn).await?;
+                f(backend).await
             }
             Err(e) => Err(e),
         }
     }
 
-    async fn session_for(&self, conn: &Arc<SshConnection>) -> Result<Arc<SftpSession>, String> {
+    async fn session_for(&self, conn: &Arc<SshConnection>) -> Result<FileBackend, String> {
         let slot = {
             let mut map = self.sessions.lock().unwrap();
             map.entry(conn.key().clone())
@@ -405,15 +430,15 @@ impl SftpManager {
         if let Some(cached) = guard.as_ref() {
             let same = cached.conn.upgrade().is_some_and(|c| Arc::ptr_eq(&c, conn));
             if same && conn.is_alive() {
-                return Ok(cached.sftp.clone());
+                return Ok(cached.backend.clone());
             }
         }
-        let sftp = open_sftp(conn).await?;
+        let backend = open_backend(conn).await?;
         *guard = Some(CachedSession {
             conn: Arc::downgrade(conn),
-            sftp: sftp.clone(),
+            backend: backend.clone(),
         });
-        Ok(sftp)
+        Ok(backend)
     }
 
     fn invalidate(&self, key: &ConnectionKey) {
@@ -442,6 +467,36 @@ const SFTP_REFUSED: &str = "the server refused to start SFTP — its sshd_config
      `Subsystem sftp` line";
 const SFTP_EXITED: &str = "the server's SFTP program exited before it answered — is \
      sftp-server installed where its sshd_config `Subsystem sftp` line points?";
+
+fn should_fallback_to_scp(err: &str) -> bool {
+    err == SFTP_REFUSED || err == SFTP_EXITED
+}
+
+/// Opens an SFTP session, automatically falling back to the legacy SCP/shell
+/// backend when the server has no working SFTP subsystem (e.g., embedded
+/// Dropbear/OpenSSH devices without `sftp-server`) and accepts POSIX `exec`.
+async fn open_backend(conn: &Arc<SshConnection>) -> Result<FileBackend, String> {
+    match open_sftp(conn).await {
+        Ok(sftp) => Ok(FileBackend::Sftp(sftp)),
+        Err(err) if should_fallback_to_scp(&err) => match ScpBackend::probe(conn.clone()).await {
+            Ok(scp) => {
+                log::info!(
+                    "ssh {:?}: SFTP unavailable ({err}); falling back to legacy SCP/shell",
+                    conn.key()
+                );
+                Ok(FileBackend::Scp(Arc::new(scp)))
+            }
+            Err(probe_err) => {
+                log::debug!(
+                    "ssh {:?}: legacy SCP/shell fallback probe failed: {probe_err}",
+                    conn.key()
+                );
+                Err(err)
+            }
+        },
+        Err(err) => Err(err),
+    }
+}
 
 /// SFTP failures that happen before the protocol starts all used to surface
 /// as the library's request timeout, ten seconds later, as "Timeout". Each
@@ -819,7 +874,7 @@ async fn run_transfer(sftp: Arc<SftpSession>, spec: SftpTransferSpec, job: Arc<J
     }
 }
 
-fn cancelled() -> String {
+pub(super) fn cancelled() -> String {
     "cancelled".to_string()
 }
 
@@ -1069,7 +1124,7 @@ async fn remote_size(
     Ok(total)
 }
 
-async fn local_size(root: &Path, recursive: bool, job: &Job) -> Result<u64, String> {
+pub(super) async fn local_size(root: &Path, recursive: bool, job: &Job) -> Result<u64, String> {
     let mut total = 0u64;
     let mut stack = vec![root.to_path_buf()];
     while let Some(path) = stack.pop() {
@@ -1101,7 +1156,7 @@ async fn local_size(root: &Path, recursive: bool, job: &Job) -> Result<u64, Stri
 }
 
 #[cfg(unix)]
-fn preserve_mode(path: &Path, mode: Option<u32>) {
+pub(super) fn preserve_mode(path: &Path, mode: Option<u32>) {
     use std::os::unix::fs::PermissionsExt;
     if let Some(mode) = mode {
         let bits = mode & 0o777;
@@ -1112,7 +1167,7 @@ fn preserve_mode(path: &Path, mode: Option<u32>) {
 }
 
 #[cfg(not(unix))]
-fn preserve_mode(_path: &Path, _mode: Option<u32>) {}
+pub(super) fn preserve_mode(_path: &Path, _mode: Option<u32>) {}
 
 #[cfg(test)]
 mod tests {
@@ -1161,6 +1216,246 @@ mod tests {
             .err()
             .expect("garbled");
         assert!(err.contains("Welcome to the box"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn backend_preserves_sftp_error_when_exec_is_also_refused() {
+        let sshd = FakeSshd::with_exec_and_subsystem(
+            super::super::test_support::Exec::Refused,
+            Subsystem::Exits,
+        )
+        .await;
+        let err = open_backend(&sshd.conn)
+            .await
+            .err()
+            .expect("must fail when both SFTP and exec fail");
+        assert!(err.contains("sftp-server"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn backend_does_not_mask_shell_banner_noise_ahead_of_sftp() {
+        let sshd = FakeSshd::with_exec_and_subsystem(
+            super::super::test_support::Exec::Exits,
+            Subsystem::Prints(b"Welcome to the box\r\n"),
+        )
+        .await;
+        let err = open_backend(&sshd.conn)
+            .await
+            .err()
+            .expect("banner noise should still be diagnosed");
+        assert!(err.contains("Welcome to the box"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_sftp_falls_back_to_legacy_scp_and_shell() {
+        use super::super::test_support::Exec;
+
+        for subsystem in [Subsystem::Exits, Subsystem::Refused] {
+            let sshd = FakeSshd::with_exec_and_subsystem(Exec::Shell, subsystem).await;
+            let backend = open_backend(&sshd.conn)
+                .await
+                .expect("must fall back to SCP/shell when SFTP is missing");
+            let FileBackend::Scp(scp) = backend else {
+                panic!("expected SCP fallback backend");
+            };
+            let (_has_scp, stat_flavor) = scp.capabilities();
+            assert_ne!(
+                stat_flavor,
+                super::super::scp::StatFlavor::Bsd,
+                "Linux test host should not detect BSD stat"
+            );
+
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let root = tmp.path().to_string_lossy().to_string();
+
+            // Realpath "." resolves to an absolute home directory.
+            match scp
+                .run_op(&SftpOp::Realpath { path: ".".into() })
+                .await
+                .expect("realpath .")
+            {
+                SftpOpResult::Link(p) => assert!(p.starts_with('/'), "{p}"),
+                other => panic!("unexpected realpath reply: {other:?}"),
+            }
+
+            // Mkdir + CreateFile + WriteFile + ReadFile + Stat + Chmod + Rename.
+            let sub = remote_join(&root, "sub dir");
+            scp.run_op(&SftpOp::Mkdir { path: sub.clone() })
+                .await
+                .expect("mkdir");
+            let f1 = remote_join(&sub, "hello world.txt");
+            scp.run_op(&SftpOp::CreateFile { path: f1.clone() })
+                .await
+                .expect("create");
+            assert!(
+                scp.run_op(&SftpOp::CreateFile { path: f1.clone() })
+                    .await
+                    .is_err(),
+                "CreateFile must fail if file already exists"
+            );
+
+            let payload = b"line 1\n\x00binary\xff\nline 2".to_vec();
+            let written_stat = match scp
+                .run_op(&SftpOp::WriteFile {
+                    path: f1.clone(),
+                    bytes: payload.clone(),
+                })
+                .await
+                .expect("write")
+            {
+                SftpOpResult::Stat(e) => e,
+                other => panic!("unexpected write reply: {other:?}"),
+            };
+            assert_eq!(written_stat.size, payload.len() as u64);
+
+            match scp
+                .run_op(&SftpOp::ReadFile {
+                    path: f1.clone(),
+                    max_bytes: 1024,
+                })
+                .await
+                .expect("read")
+            {
+                SftpOpResult::File { bytes, entry } => {
+                    assert_eq!(bytes, payload);
+                    assert_eq!(entry.size, payload.len() as u64);
+                }
+                other => panic!("unexpected read reply: {other:?}"),
+            }
+
+            scp.run_op(&SftpOp::Chmod {
+                path: f1.clone(),
+                mode: 0o750,
+            })
+            .await
+            .expect("chmod");
+            match scp
+                .run_op(&SftpOp::Stat { path: f1.clone() })
+                .await
+                .expect("stat")
+            {
+                SftpOpResult::Stat(e) => assert_eq!(e.permissions & 0o777, 0o750),
+                other => panic!("unexpected stat reply: {other:?}"),
+            }
+
+            // Symlink to dir & Readlink & list_dir target_is_dir detection.
+            let link = remote_join(&root, "link to sub");
+            std::os::unix::fs::symlink(&sub, &link).expect("symlink");
+            match scp
+                .run_op(&SftpOp::Readlink { path: link.clone() })
+                .await
+                .expect("readlink")
+            {
+                SftpOpResult::Link(t) => assert_eq!(t, sub),
+                other => panic!("unexpected readlink reply: {other:?}"),
+            }
+
+            let entries = scp.list_dir(&root).await.expect("list_dir");
+            let sub_entry = entries
+                .iter()
+                .find(|e| e.name == "sub dir")
+                .expect("sub dir listed");
+            assert_eq!(sub_entry.kind, SftpEntryKind::Dir);
+            let link_entry = entries
+                .iter()
+                .find(|e| e.name == "link to sub")
+                .expect("symlink listed");
+            assert_eq!(link_entry.kind, SftpEntryKind::Symlink);
+            assert!(link_entry.target_is_dir);
+
+            // put_bytes + Rename + Download + Upload transfers (single file and recursive dir).
+            let f2 = remote_join(&sub, "put.bin");
+            let reported_cell = std::sync::Mutex::new(0u64);
+            scp.put_bytes(&f2, b"abcdef", &|n| {
+                *reported_cell.lock().unwrap() = n;
+            })
+            .await
+            .expect("put_bytes");
+            let reported = *reported_cell.lock().unwrap();
+            assert_eq!(reported, 6);
+
+            let f2_renamed = remote_join(&sub, "put renamed.bin");
+            scp.run_op(&SftpOp::Rename {
+                from: f2,
+                to: f2_renamed.clone(),
+            })
+            .await
+            .expect("rename");
+
+            // Recursive download of `sub dir`.
+            let local_dl_dir = tmp.path().join("downloaded_sub");
+            let dl_job = Arc::new(Job {
+                id: 1,
+                pane_id: 1,
+                kind: SftpTransferKind::Download,
+                local: local_dl_dir.to_string_lossy().to_string(),
+                remote: sub.clone(),
+                cancel: AtomicBool::new(false),
+                progress: Mutex::new(JobProgress::new()),
+                done_at: Mutex::new(None),
+            });
+            scp.run_transfer(
+                SftpTransferSpec {
+                    pane_id: 1,
+                    kind: SftpTransferKind::Download,
+                    local: local_dl_dir.clone(),
+                    remote: sub.clone(),
+                    recursive: true,
+                },
+                dl_job.clone(),
+            )
+            .await;
+            assert_eq!(dl_job.snapshot().state, SftpJobState::Done);
+            assert_eq!(
+                std::fs::read(local_dl_dir.join("hello world.txt")).expect("dl file"),
+                payload
+            );
+            assert_eq!(
+                std::fs::read(local_dl_dir.join("put renamed.bin")).expect("dl put"),
+                b"abcdef"
+            );
+
+            // Recursive upload back to a new remote folder.
+            let remote_ul_dir = remote_join(&root, "uploaded_sub");
+            let ul_job = Arc::new(Job {
+                id: 2,
+                pane_id: 1,
+                kind: SftpTransferKind::Upload,
+                local: local_dl_dir.to_string_lossy().to_string(),
+                remote: remote_ul_dir.clone(),
+                cancel: AtomicBool::new(false),
+                progress: Mutex::new(JobProgress::new()),
+                done_at: Mutex::new(None),
+            });
+            scp.run_transfer(
+                SftpTransferSpec {
+                    pane_id: 1,
+                    kind: SftpTransferKind::Upload,
+                    local: local_dl_dir.clone(),
+                    remote: remote_ul_dir.clone(),
+                    recursive: true,
+                },
+                ul_job.clone(),
+            )
+            .await;
+            assert_eq!(ul_job.snapshot().state, SftpJobState::Done);
+            assert_eq!(
+                std::fs::read(Path::new(&remote_ul_dir).join("hello world.txt")).expect("ul file"),
+                payload
+            );
+
+            // RemoveFile and RemoveDir.
+            scp.run_op(&SftpOp::RemoveFile { path: f2_renamed })
+                .await
+                .expect("remove file");
+            scp.run_op(&SftpOp::RemoveDir {
+                path: remote_ul_dir.clone(),
+            })
+            .await
+            .expect("remove dir");
+            assert!(!Path::new(&remote_ul_dir).exists());
+        }
     }
 
     #[test]
